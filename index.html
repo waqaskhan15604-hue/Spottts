@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Binance Early Pump Radar PRO</title>
+<style>
+:root{color-scheme:dark;--bg:#080d18;--panel:#111a2b;--line:#24324a;--muted:#91a2bd;--text:#edf3ff;--green:#28d69a;--yellow:#f5c451;--red:#ff647c;--blue:#68a8ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,Segoe UI,Arial}
+header{padding:20px 16px;background:linear-gradient(120deg,#10223c,#111629);border-bottom:1px solid var(--line)}
+h1{font-size:22px;margin:0 0 6px}p{margin:5px 0;color:var(--muted)}main{max-width:1400px;margin:auto;padding:14px}
+.toolbar,.stats,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button,select,input{background:#18253b;color:var(--text);border:1px solid #34445f;border-radius:8px;padding:9px 11px;font:inherit}
+button{cursor:pointer;background:#1e5c9e;border-color:#367bc0;font-weight:650}button.stop{background:#603043;border-color:#96516b}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.stat{background:#0c1423;border:1px solid var(--line);border-radius:9px;padding:10px}.stat b{display:block;font-size:20px;margin-top:4px}.muted{color:var(--muted)}
+.note{font-size:12px;line-height:1.5;color:var(--muted)}
+.status{padding:8px 10px;border-radius:8px;background:#0c1423;color:var(--muted);flex:1;min-width:180px}
+.tablewrap{overflow:auto}.table{width:100%;border-collapse:collapse;min-width:980px}.table th,.table td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.table th:first-child,.table td:first-child{text-align:left}.table th{color:#9fb2d0;font-size:12px;position:sticky;top:0;background:#111a2b}
+.signal{font-weight:750;border-radius:6px;padding:4px 7px}.early{color:var(--green);background:#123c35}.watch{color:var(--yellow);background:#45391c}.avoid{color:var(--red);background:#472431}
+.good{color:var(--green)}.bad{color:var(--red)}.small{font-size:12px}.footer{padding:14px 3px;color:var(--muted);font-size:12px}
+@media(max-width:700px){h1{font-size:19px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}main{padding:9px}.toolbar>*{flex:1}}
+</style>
+</head>
+<body>
+<header>
+<h1>Binance Early Pump Radar PRO</h1>
+<p>Spot USDT • 5m / 15m momentum • volume acceleration • order-book checks • historical pattern sample</p>
+</header>
+<main>
+<div class="toolbar">
+<button id="start">Start scanner</button><button id="stop" class="stop">Stop</button>
+<label class="small">Batch size <select id="batch"><option>20</option><option selected>35</option><option>50</option></select></label>
+<label class="small">Min 24h quote volume ($) <input id="minvol" type="number" value="500000" min="0" style="width:115px"></label>
+<label class="small">Refresh <select id="refresh"><option value="30">30 sec</option><option value="60" selected>60 sec</option><option value="90">90 sec</option></select></label>
+<div class="status" id="status">Ready. Press Start scanner.</div>
+</div>
+<div class="stats">
+<div class="stat"><span class="muted">Eligible USDT pairs</span><b id="pairs">—</b></div>
+<div class="stat"><span class="muted">Detailed scans completed</span><b id="scanned">0</b></div>
+<div class="stat"><span class="muted">Early signals</span><b id="earlyCount">0</b></div>
+<div class="stat"><span class="muted">Last update</span><b id="updated" style="font-size:15px">—</b></div>
+</div>
+<div class="panel">
+<b>Signals</b>
+<p class="note">EARLY = multiple momentum conditions align, not a prediction or guaranteed pump. The scanner rotates through the eligible universe in batches to reduce Binance API load. It does not place orders.</p>
+<div class="tablewrap">
+<table class="table"><thead><tr>
+<th>Coin</th><th>Signal</th><th>Score</th><th>5m</th><th>15m</th><th>Vol ratio</th><th>Buy %</th><th>Spread</th><th>Book imbalance</th><th>24h volume</th><th>History sample</th>
+</tr></thead><tbody id="rows"><tr><td colspan="11" class="muted" style="text-align:center">No scan yet.</td></tr></tbody></table>
+</div>
+</div>
+<div class="panel">
+<b>How the score works</b>
+<p class="note">The score combines short-term returns, current candle volume versus recent average, taker-buy ratio, spread, and top-of-book depth imbalance. It is a ranking score (0–100), not a probability. History sample is calculated from up to 500 recent 5-minute candles for coins that receive a detailed scan; it is not a 30–90 day backtest.</p>
+</div>
+<div class="footer">Data: Binance public Spot REST API. API availability, rate limits, network conditions and exchange restrictions can affect results. Always verify the live order book before trading. This tool is informational only.</div>
+</main>
+<script>
+const API='https://api.binance.com';
+let running=false,timer=null,universe=[],cursor=0,scanCount=0,results=new Map(),busy=false;
+const $=id=>document.getElementById(id);
+const fmt=(n,d=2)=>Number.isFinite(n)?n.toFixed(d):'—';
+const pct=n=>(n>=0?'+':'')+fmt(n,2)+'%';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function get(path){
+ const r=await fetch(API+path,{cache:'no-store'});
+ if(!r.ok)throw new Error('Binance API '+r.status);
+ return r.json();
+}
+async function loadUniverse(){
+ const [info,tickers]=await Promise.all([get('/api/v3/exchangeInfo'),get('/api/v3/ticker/24hr')]);
+ const tmap=new Map(tickers.map(x=>[x.symbol,x]));
+ const min=Number($('minvol').value)||0;
+ universe=info.symbols.filter(s=>s.status==='TRADING'&&s.isSpotTradingAllowed&&s.quoteAsset==='USDT'&&!/UPUSDT|DOWNUSDT|BULLUSDT|BEARUSDT/.test(s.symbol))
+ .map(s=>({symbol:s.symbol,base:s.baseAsset,t:tmap.get(s.symbol)}))
+ .filter(x=>x.t&&Number(x.t.quoteVolume)>=min&&Number(x.t.lastPrice)>0)
+ .sort((a,b)=>Number(b.t.quoteVolume)-Number(a.t.quoteVolume));
+ $('pairs').textContent=universe.length.toLocaleString();
+ if(cursor>=universe.length)cursor=0;
+}
+function avg(a){return a.length?a.reduce((x,y)=>x+y,0)/a.length:0}
+function calcHistory(k){
+ // Pattern: volume >= 1.8x previous 20-candle average and taker buy ratio >= 0.55.
+ // Win = price is at least 0.5% higher after the next 3 completed candles.
+ let tests=0,wins=0,rets=[];
+ for(let i=20;i<k.length-3;i++){
+  const base=avg(k.slice(i-20,i).map(x=>Number(x[5])));
+  const vol=base?Number(k[i][5])/base:0;
+  const buy=Number(k[i][9])/Math.max(Number(k[i][5]),1e-12);
+  if(vol>=1.8&&buy>=.55){
+   const ret=(Number(k[i+3][4])/Number(k[i][4])-1)*100;
+   tests++;rets.push(ret);if(ret>=.5)wins++;
+  }
+ }
+ return tests?`${wins}/${tests} (${fmt(wins/tests*100,0)}%)`:'Not enough signals';
+}
+function scoreData(k,book,tick){
+ const last=k[k.length-1],prev=k[k.length-2],close=Number(last[4]),c5=(close/Number(k[k.length-2][4])-1)*100;
+ const c15=(close/Number(k[k.length-4][4])-1)*100;
+ const vols=k.slice(-13,-1).map(x=>Number(x[5])),vavg=avg(vols),vr=vavg?Number(last[5])/vavg:0;
+ const buy=Number(last[9])/Math.max(Number(last[5]),1e-12)*100;
+ const bid=Number(book.bids[0][0]),ask=Number(book.asks[0][0]),spread=(ask-bid)/((ask+bid)/2)*100;
+ const bidQty=book.bids.slice(0,10).reduce((s,x)=>s+Number(x[0])*Number(x[1]),0);
+ const askQty=book.asks.slice(0,10).reduce((s,x)=>s+Number(x[0])*Number(x[1]),0);
+ const imbalance=(bidQty+askQty)?(bidQty-askQty)/(bidQty+askQty):0;
+ let score=0;
+ score+=Math.max(0,Math.min(20,c5*8));
+ score+=Math.max(0,Math.min(15,c15*3));
+ score+=Math.max(0,Math.min(25,(vr-1)*10));
+ score+=Math.max(0,Math.min(20,(buy-45)*1.0));
+ score+=Math.max(-10,Math.min(15,imbalance*25));
+ if(spread>.25)score-=20;else if(spread>.12)score-=8;
+ if(Number(tick.priceChangePercent)<-10)score-=8;
+ score=Math.max(0,Math.min(100,score));
+ let signal='AVOID';
+ if(score>=68&&vr>=1.8&&buy>=55&&spread<=.20&&c5<3.5)signal='EARLY';
+ else if(score>=42&&vr>=1.35&&buy>=51&&spread<=.30)signal='WATCH';
+ return {c5,c15,vr,buy,spread,imbalance,score,signal};
+}
+function render(){
+ const arr=[...results.values()].sort((a,b)=>b.score-a.score);
+ $('earlyCount').textContent=arr.filter(x=>x.signal==='EARLY').length;
+ $('scanned').textContent=scanCount.toLocaleString();
+ $('rows').innerHTML=arr.slice(0,100).map(x=>`<tr>
+ <td><b>${esc(x.symbol)}</b></td><td><span class="signal ${x.signal.toLowerCase()}">${x.signal}</span></td>
+ <td><b>${fmt(x.score,0)}</b></td><td class="${x.c5>=0?'good':'bad'}">${pct(x.c5)}</td>
+ <td class="${x.c15>=0?'good':'bad'}">${pct(x.c15)}</td><td>${fmt(x.vr,2)}x</td>
+ <td>${fmt(x.buy,1)}%</td><td>${fmt(x.spread,3)}%</td><td>${fmt(x.imbalance*100,1)}%</td>
+ <td>$${(x.quoteVolume/1e6).toFixed(2)}M</td><td>${esc(x.history)}</td></tr>`).join('')||'<tr><td colspan="11" class="muted" style="text-align:center">Waiting for data…</td></tr>';
+}
+async function scanBatch(){
+ if(busy||!running)return;busy=true;
+ try{
+  if(!universe.length)await loadUniverse();
+  const n=Number($('batch').value),batch=[];
+  for(let i=0;i<Math.min(n,universe.length);i++){batch.push(universe[cursor]);cursor=(cursor+1)%universe.length;}
+  $('status').textContent=`Scanning ${batch.length} pairs… next batch rotates through ${universe.length} eligible pairs.`;
+  // Detailed candles are requested in small parallel groups to limit request bursts.
+  for(let j=0;j<batch.length;j+=5){
+   if(!running)break;
+   const group=batch.slice(j,j+5);
+   const settled=await Promise.allSettled(group.map(async item=>{
+    const [k,book]=await Promise.all([
+     get('/api/v3/klines?symbol='+item.symbol+'&interval=5m&limit=500'),
+     get('/api/v3/depth?symbol='+item.symbol+'&limit=20')
+    ]);
+    const d=scoreData(k,book,item.t);
+    return {...d,symbol:item.symbol,quoteVolume:Number(item.t.quoteVolume),history:calcHistory(k)};
+   }));
+   for(const s of settled)if(s.status==='fulfilled'){results.set(s.value.symbol,s.value);scanCount++;}
+  }
+  render();$('updated').textContent=new Date().toLocaleTimeString();
+  $('status').textContent=`Running • scanned ${scanCount} detailed symbol batches • next batch starts at pair ${cursor+1}/${universe.length}.`;
+ }catch(e){$('status').textContent='Error: '+e.message+' — wait and retry; Binance may rate-limit requests.';}
+ finally{busy=false;}
+}
+function start(){
+ if(running)return;running=true;$('start').disabled=true;$('stop').disabled=false;
+ scanBatch();timer=setInterval(scanBatch,Number($('refresh').value)*1000);
+}
+function stop(){running=false;$('start').disabled=false;clearInterval(timer);$('status').textContent='Stopped.';}
+$('start').addEventListener('click',start);$('stop').addEventListener('click',stop);
+$('minvol').addEventListener('change',async()=>{try{await loadUniverse();$('status').textContent='Universe updated.';}catch(e){$('status').textContent=e.message;}});
+$('stop').disabled=true;
+</script>
+</body>
+</html>
